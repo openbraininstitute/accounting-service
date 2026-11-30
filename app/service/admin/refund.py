@@ -57,7 +57,7 @@ async def refund_job(repos: RepositoryGroup, refund_request: AdminRefundIn) -> A
     with ensure_result(error_message="Account not found"):
         accounts = await repos.account.get_accounts_by_proj_id(proj_id=job.proj_id)
     # Lock the accounts before checking the cap to serialize concurrent refunds
-    await repos.account.lock_accounts(sorted([accounts.sys.id, accounts.proj.id]))
+    await repos.account.lock_accounts([accounts.sys.id, accounts.proj.id])
     charged, refunded = await repos.ledger.get_sys_amounts_for_job(job.id)
     refundable = charged - refunded
     amount = refund_request.amount if refund_request.amount is not None else refundable

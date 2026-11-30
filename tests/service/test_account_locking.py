@@ -11,6 +11,7 @@ lock the accounts, using two concurrent transactions:
 """
 
 import asyncio
+import functools
 from collections.abc import Awaitable, Callable, Iterable
 from decimal import Decimal
 from uuid import UUID
@@ -20,7 +21,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.constants import ServiceSubtype, ServiceType
+from app.constants import AccountType, ServiceSubtype, ServiceType
 from app.db.model import Account
 from app.db.session import database_session_manager
 from app.errors import ApiError, ApiErrorCode
@@ -76,7 +77,8 @@ async def _lock(db: AsyncSession, account_ids: Iterable[UUID], *, nowait: bool =
         sa.select(Account.id)
         .where(Account.id.in_(account_ids))
         .order_by(Account.id)
-        .with_for_update(nowait=nowait)
+        # same lock mode used by the services
+        .with_for_update(nowait=nowait, key_share=True)
     )
 
 
@@ -338,3 +340,116 @@ async def test_lock_accounts_returns_the_values_read_after_locking(db):
     result = await repos.account.lock_accounts([ids["proj"]])
     assert result[ids["proj"]] is account
     assert account.balance == 10
+
+
+async def test_locked_accounts_dont_block_the_foreign_key_checks(db):
+    ids = await _create_accounts(db, order=["sys", "vlab", "proj", "rsv", "proj2", "rsv2"])
+    async with database_session_manager.session() as db_concurrent:
+        await RepositoryGroup(db=db_concurrent).account.lock_accounts([ids["vlab"], ids["proj"]])
+        # fail instead of waiting if the foreign key checks conflict with the locks
+        await db.execute(sa.text("SET LOCAL lock_timeout = '1s'"))
+        job = await RepositoryGroup(db=db).job.insert_job(
+            job_id=UUID(int=100),
+            vlab_id=ids["vlab"],
+            proj_id=ids["proj"],
+            service_type=ServiceType.STORAGE,
+            service_subtype=ServiceSubtype.STORAGE,
+        )
+        await RepositoryGroup(db=db).job.update_job(
+            job_id=job.id, vlab_id=ids["vlab"], proj_id=ids["proj"], usage_params={"size": 1}
+        )
+
+
+@pytest.mark.usefixtures("_db_price")
+async def test_reservation_is_not_blocked_by_a_locked_virtual_lab(db):
+    # the virtual lab is sorted before the project, as in a concurrent budget assign that
+    # locked the virtual lab and is waiting for the project locked by the reservation:
+    # the reservation shouldn't wait for the virtual lab when inserting the job
+    ids = await _create_accounts(
+        db, order=["sys", "vlab", "proj", "rsv", "proj2", "rsv2"], balances={"proj": 100}
+    )
+    async with database_session_manager.session() as db_concurrent:
+        await RepositoryGroup(db=db_concurrent).account.lock_accounts([ids["vlab"]])
+        async with asyncio.timeout(BLOCKED_TIMEOUT):
+            result = await _run_in_new_session(_oneshot_reservation(ids, count=1_000_000))
+
+    assert result.amount == 10
+    balances = await _get_balances(db, ids)
+    assert balances["proj"] == 90
+    assert balances["rsv"] == 10
+
+
+async def _add_funded_project(db_concurrent, ids):
+    repos = RepositoryGroup(db=db_concurrent)
+    proj = await repos.account.add_proj_account(UUID(int=100), name="proj3", vlab_id=ids["vlab"])
+    await budget.assign(repos, ids["vlab"], proj.id, Decimal(50))
+
+
+async def _disable_project(db_concurrent, ids):
+    await RepositoryGroup(db=db_concurrent).account.set_accounts_enabled(
+        [ids["proj"], ids["rsv"]], enabled=False
+    )
+
+
+async def _disable_virtual_lab(db_concurrent, ids):
+    await RepositoryGroup(db=db_concurrent).account.set_accounts_enabled(
+        [ids[name] for name in ["vlab", "proj", "rsv", "proj2", "rsv2"]], enabled=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("while_blocked", "status_code", "error_code", "message"),
+    [
+        pytest.param(
+            _add_funded_project,
+            409,
+            ApiErrorCode.INVALID_REQUEST,
+            "modified concurrently",
+            id="project_added",
+        ),
+        pytest.param(
+            _disable_project,
+            409,
+            ApiErrorCode.INVALID_REQUEST,
+            "modified concurrently",
+            id="project_disabled",
+        ),
+        pytest.param(
+            _disable_virtual_lab,
+            404,
+            ApiErrorCode.ENTITY_NOT_FOUND,
+            "Virtual lab not found",
+            id="vlab_disabled",
+        ),
+    ],
+)
+async def test_deplete_virtual_lab_fails_if_the_accounts_are_modified_while_waiting(
+    db, while_blocked, status_code, error_code, message
+):
+    ids = await _create_accounts(
+        db,
+        order=["sys", "vlab", "proj", "rsv", "proj2", "rsv2"],
+        balances={"vlab": 100, "proj": 10},
+    )
+
+    with pytest.raises(ApiError, match=message) as exc_info:
+        await _run_while_locked(
+            lambda repos: budget.deplete_virtual_lab(repos, ids["vlab"]),
+            # the service waits for the system account, without holding any other lock
+            locked_ids=[ids["sys"]],
+            while_blocked=functools.partial(while_blocked, ids=ids),
+        )
+    assert exc_info.value.http_status_code == status_code
+    assert exc_info.value.error_code == error_code
+
+    # nothing has been depleted
+    rows = (
+        await db.execute(
+            sa.select(Account.account_type, sa.func.sum(Account.balance)).group_by(
+                Account.account_type
+            )
+        )
+    ).all()
+    balances = dict(rows)
+    assert balances[AccountType.SYS] == 0
+    assert balances[AccountType.VLAB] + balances[AccountType.PROJ] == 110

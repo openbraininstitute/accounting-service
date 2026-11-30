@@ -118,9 +118,17 @@ class AccountRepository(BaseRepository):
         of accounts cannot deadlock each other, provided that each transaction locks all
         the accounts that it needs with a single call, before modifying any of them.
 
+        The rows are locked with FOR NO KEY UPDATE, because the key columns are never
+        modified: unlike FOR UPDATE, it doesn't conflict with the FOR KEY SHARE locks
+        taken implicitly by the foreign key checks when inserting or updating the rows
+        referencing the accounts (e.g. the jobs), so those statements don't wait.
+
         The returned rows are read after acquiring the locks, so they contain the latest
         committed values (e.g. the balance), even if the same accounts were already loaded
         in the session before.
+
+        Raises:
+            NoResultFound: if any of the accounts is missing.
         """
         account_ids = set(account_ids)
         if not account_ids:
@@ -129,7 +137,7 @@ class AccountRepository(BaseRepository):
             sa.select(Account)
             .where(Account.id.in_(account_ids))
             .order_by(Account.id)
-            .with_for_update()
+            .with_for_update(key_share=True)
             # refresh the accounts already in the session, or their values could be stale
             .execution_options(populate_existing=True)
         )

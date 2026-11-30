@@ -4,6 +4,8 @@ from decimal import Decimal
 from http import HTTPStatus
 from uuid import UUID
 
+from sqlalchemy.exc import NoResultFound
+
 from app.constants import D0, AccountType, TransactionType
 from app.db.model import Account
 from app.errors import ApiError, ApiErrorCode, ensure_result
@@ -27,18 +29,11 @@ async def top_up(repos: RepositoryGroup, vlab_id: UUID, amount: Decimal) -> None
     )
 
 
-def _account_not_found() -> ApiError:
-    return ApiError(
-        message="Account not found",
-        error_code=ApiErrorCode.ENTITY_NOT_FOUND,
-        http_status_code=HTTPStatus.NOT_FOUND,
-    )
-
-
 def _check_proj_in_vlab(proj: Account, vlab_id: UUID, *, label: str) -> None:
     """Check that the account is an enabled project belonging to the given virtual lab."""
     if proj.account_type != AccountType.PROJ or not proj.enabled:
-        raise _account_not_found()
+        err = f"Account {proj.id} isn't an enabled project"
+        raise NoResultFound(err)
     if proj.parent_id != vlab_id:
         raise ApiError(
             message=f"The {label} doesn't belong to the virtual-lab",
@@ -58,12 +53,13 @@ async def _lock_vlab_and_projs(
     """
     with ensure_result(error_message="Account not found"):
         locked = await repos.account.lock_accounts([vlab_id, *projs])
-    for proj_id, label in projs.items():
-        _check_proj_in_vlab(locked[proj_id], vlab_id, label=label)
-    # the projects belong to the virtual lab, so the account type is guaranteed to be VLAB
-    vlab = locked[vlab_id]
-    if not vlab.enabled:
-        raise _account_not_found()
+        for proj_id, label in projs.items():
+            _check_proj_in_vlab(locked[proj_id], vlab_id, label=label)
+        # the projects belong to the virtual lab, so the account type is guaranteed to be VLAB
+        vlab = locked[vlab_id]
+        if not vlab.enabled:
+            err = f"Account {vlab.id} has been disabled"
+            raise NoResultFound(err)
     return vlab, {proj_id: locked[proj_id] for proj_id in projs}
 
 
@@ -188,11 +184,25 @@ async def deplete_virtual_lab(repos: RepositoryGroup, vlab_id: UUID) -> Decimal:
     with ensure_result(error_message="Virtual lab not found"):
         vlab = await repos.account.get_vlab_account(vlab_id=vlab_id)
     projects = await repos.account.get_proj_accounts_for_vlab(vlab_id=vlab_id)
+    proj_ids = {proj.id for proj in projects}
     # Lock all involved accounts up front to avoid deadlocks, and use the balances read after
     # acquiring the locks, because they may have been updated by concurrent transactions
-    locked = await repos.account.lock_accounts(
-        [system_account.id, vlab.id, *(p.id for p in projects)]
-    )
+    with ensure_result(error_message="Virtual lab not found"):
+        locked = await repos.account.lock_accounts([system_account.id, vlab.id, *proj_ids])
+        if not locked[vlab.id].enabled:
+            err = f"Account {vlab.id} has been disabled"
+            raise NoResultFound(err)
+    # The projects may have been created or disabled while waiting for the locks.
+    # New credits cannot be assigned to other projects now that the virtual lab is locked,
+    # so it's enough to check that the enabled projects are still the locked ones.
+    # Locking the new projects here could cause deadlocks, so the caller should retry.
+    current_projects = await repos.account.get_proj_accounts_for_vlab(vlab_id=vlab_id)
+    if {proj.id for proj in current_projects} != proj_ids:
+        raise ApiError(
+            message="The projects of the virtual lab have been modified concurrently, retry",
+            error_code=ApiErrorCode.INVALID_REQUEST,
+            http_status_code=HTTPStatus.CONFLICT,
+        )
     total_amount = D0
     for proj in projects:
         proj_balance = locked[proj.id].balance
