@@ -9,7 +9,7 @@ from app.errors import ApiError, ApiErrorCode
 from app.repository.group import RepositoryGroup
 from app.service import budget as test_module
 
-from tests.constants import PROJ_ID, PROJ_ID_2, RSV_ID, VLAB_ID, VLAB_ID_2
+from tests.constants import PROJ_ID, PROJ_ID_2, RSV_ID, SYS_ID, VLAB_ID, VLAB_ID_2
 
 VLAB = UUID(VLAB_ID)
 VLAB_2 = UUID(VLAB_ID_2)
@@ -18,6 +18,12 @@ PROJ_2 = UUID(PROJ_ID_2)
 RSV = UUID(RSV_ID)
 PROJ_OTHER_VLAB = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0001")
 MISSING = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0002")
+SYS = UUID(SYS_ID)
+# projects whose parent isn't a virtual lab, since the parent type isn't enforced on creation
+PROJ_UNDER_PROJ = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0003")
+PROJ_UNDER_PROJ_2 = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0004")
+PROJ_UNDER_SYS = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0005")
+PROJ_UNDER_SYS_2 = UUID("3c2ad7f4-8d7d-4c4c-9d61-6e2b1b0a0006")
 
 
 @pytest.fixture
@@ -33,6 +39,23 @@ async def _db_other_vlab(db, _db_account):
                 "name": "vlab_02/proj_01",
                 "balance": 100,
             },
+            *(
+                {
+                    "id": proj_id,
+                    "account_type": "PROJ",
+                    "parent_id": parent_id,
+                    "name": f"wrong_parent_{i}",
+                    "balance": 100,
+                }
+                for i, (proj_id, parent_id) in enumerate(
+                    [
+                        (PROJ_UNDER_PROJ, PROJ_OTHER_VLAB),
+                        (PROJ_UNDER_PROJ_2, PROJ_OTHER_VLAB),
+                        (PROJ_UNDER_SYS, SYS),
+                        (PROJ_UNDER_SYS_2, SYS),
+                    ]
+                )
+            ),
         ],
     )
     await db.commit()
@@ -126,6 +149,22 @@ async def test_move(db):
             ApiErrorCode.INVALID_REQUEST,
             "The project doesn't belong to the virtual-lab",
             id="other_vlab",
+        ),
+        pytest.param(
+            PROJ_OTHER_VLAB,
+            PROJ_UNDER_PROJ,
+            None,
+            ApiErrorCode.ENTITY_NOT_FOUND,
+            "Account not found",
+            id="vlab_is_a_proj",
+        ),
+        pytest.param(
+            SYS,
+            PROJ_UNDER_SYS,
+            None,
+            ApiErrorCode.ENTITY_NOT_FOUND,
+            "Account not found",
+            id="vlab_is_sys",
         ),
     ],
 )
@@ -254,6 +293,24 @@ async def test_assign_and_reverse_insufficient_funds(db, func, message):
             ApiErrorCode.INVALID_REQUEST,
             "The debited and credited accounts must be different",
             id="same_proj",
+        ),
+        pytest.param(
+            PROJ_OTHER_VLAB,
+            PROJ_UNDER_PROJ,
+            PROJ_UNDER_PROJ_2,
+            None,
+            ApiErrorCode.ENTITY_NOT_FOUND,
+            "Account not found",
+            id="vlab_is_a_proj",
+        ),
+        pytest.param(
+            SYS,
+            PROJ_UNDER_SYS,
+            PROJ_UNDER_SYS_2,
+            None,
+            ApiErrorCode.ENTITY_NOT_FOUND,
+            "Account not found",
+            id="vlab_is_sys",
         ),
     ],
 )

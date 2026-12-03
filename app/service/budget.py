@@ -55,10 +55,10 @@ async def _lock_vlab_and_projs(
         locked = await repos.account.lock_accounts([vlab_id, *projs])
         for proj_id, label in projs.items():
             _check_proj_in_vlab(locked[proj_id], vlab_id, label=label)
-        # the projects belong to the virtual lab, so the account type is guaranteed to be VLAB
+        # the parent type of the projects isn't enforced when they are created, so check it here
         vlab = locked[vlab_id]
-        if not vlab.enabled:
-            err = f"Account {vlab.id} has been disabled"
+        if vlab.account_type != AccountType.VLAB or not vlab.enabled:
+            err = f"Account {vlab.id} isn't an enabled virtual lab"
             raise NoResultFound(err)
     return vlab, {proj_id: locked[proj_id] for proj_id in projs}
 
