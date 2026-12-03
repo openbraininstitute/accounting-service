@@ -103,8 +103,8 @@ async def set_account_status(
     children = await repos.account.get_child_account_ids([account.id])
     grandchildren = await repos.account.get_child_account_ids(children)
     all_ids = [account.id, *children, *grandchildren]
-    # Lock all involved accounts up front in deterministic order to avoid deadlocks
-    await repos.account.lock_accounts(sorted(all_ids))
+    # Lock all involved accounts up front to avoid deadlocks
+    await repos.account.lock_accounts(all_ids)
     updated = await repos.account.set_accounts_enabled(all_ids, enabled=enabled)
     # Open jobs are reported as a warning, not blocked: the periodic chargers cannot
     # charge them while the accounts are disabled

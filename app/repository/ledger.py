@@ -11,6 +11,7 @@ from sqlalchemy import func, true
 from app.constants import D0, AccountType, TransactionType
 from app.db.model import Account, Journal, Ledger
 from app.logger import L
+from app.repository.account import AccountRepository
 from app.repository.base import BaseRepository
 from app.schema.api import PaginatedParams
 
@@ -38,12 +39,7 @@ class LedgerRepository(BaseRepository):
             L.warning("Negative transaction amount: {}", amount)
         # Lock both accounts in deterministic order to prevent deadlocks
         # and ensure consistent insertion order in journal and ledger
-        await self.db.execute(
-            sa.select(Account.id)
-            .where(Account.id.in_([debited_from, credited_to]))
-            .order_by(Account.id)
-            .with_for_update()
-        )
+        await AccountRepository(self.db).lock_accounts([debited_from, credited_to])
         query = (
             sa.insert(Journal)
             .values(
