@@ -32,7 +32,6 @@ dev = [
     "pytest",
     "pytest-asyncio>=0.24",
     "pytest-cov",
-    "pytest-loguru",
     "ruff",
     "types-PyYAML",
 ]
